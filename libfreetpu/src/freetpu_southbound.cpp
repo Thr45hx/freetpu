@@ -54,7 +54,7 @@ struct Api {
   ThrStatus (*set_input_edge)(ThrGraph*, const char*) = nullptr;
   ThrStatus (*set_output_edge)(ThrGraph*, const char*) = nullptr;
   ThrStatus (*assign)(ThrGraph*, const char*, ThrHandle, const char*) = nullptr;
-  ThrStatus (*annotate_graph)(ThrGraph*, const char*, const char*) = nullptr;
+  ThrStatus (*annotate_graph)(ThrGraph*, const char*, const char*) = nullptr;  // optional
   ThrStatus (*register_buffer)(ThrContext*, int, void*, size_t, size_t, ThrHandle*) = nullptr;
   ThrStatus (*unregister_buffer)(ThrContext*, ThrHandle) = nullptr;
   ThrInvocationContext* (*invocation_get)(ThrGraph*, ThrContext*) = nullptr;
@@ -77,6 +77,7 @@ bool resolve(void* library, const char* name, Fn* out) {
 // Returns the first missing function, or nullptr if all are there.
 const char* load_api(void* library, Api* api) {
   (void)resolve(library, "thrGetVendorApiVersion", &api->version);
+  (void)resolve(library, "thrGraphAnnotateGraph", &api->annotate_graph);
 #define FREETPU_SB_LOAD(field, name) \
   if (!resolve(library, name, &api->field)) return name
   FREETPU_SB_LOAD(initialize, "thrInitialize");
@@ -94,7 +95,6 @@ const char* load_api(void* library, Api* api) {
   FREETPU_SB_LOAD(set_input_edge, "thrGraphSetInputEdge");
   FREETPU_SB_LOAD(set_output_edge, "thrGraphSetOutputEdge");
   FREETPU_SB_LOAD(assign, "thrGraphAssignSq");
-  FREETPU_SB_LOAD(annotate_graph, "thrGraphAnnotateGraph");
   FREETPU_SB_LOAD(register_buffer, "thrRegisterBufferWithOffset");
   FREETPU_SB_LOAD(unregister_buffer, "thrUnregisterBuffer");
   FREETPU_SB_LOAD(invocation_get, "thrInvocationContextGet");
@@ -159,28 +159,32 @@ struct SouthboundDevice::Impl {
     return fail(FREETPU_ERR_DEVICE, std::string(call) + " failed");
   }
 
+  // If the service refuses, the port stays marked as attached.
+  bool detach(SouthboundModel* model, Port* port) {
+    if (!port->attached) return true;
+    model->prepared = false;
+    if (api.detach(model->invocation, context, port->name.c_str(), port->handle) != 0) return false;
+    port->attached = false;
+    return true;
+  }
+
   // Releases in reverse order of creation. Works on half-built models too.
+  // Stops when the service refuses and keeps the rest, so it can be called again.
   bool release(SouthboundModel* model) {
-    bool ok = true;
-    if (model->invocation) {
-      for (Port& port : model->ports) {
-        if (port.attached) {
-          ok &= api.detach(model->invocation, context, port.name.c_str(), port.handle) == 0;
-          port.attached = false;
-        }
-      }
-      ok &= api.invocation_delete(model->graph, model->invocation) == 0;
-      model->invocation = nullptr;
+    for (Port& port : model->ports) {
+      if (!detach(model, &port)) return false;
     }
-    if (model->graph) {
-      ok &= api.graph_delete(model->graph) == 0;
-      model->graph = nullptr;
+    if (model->invocation && api.invocation_delete(model->graph, model->invocation) != 0) {
+      return false;
     }
-    if (model->container_loaded) {
-      ok &= api.unload_container(context, model->container_handle) == 0;
-      model->container_loaded = false;
+    model->invocation = nullptr;
+    if (model->graph && api.graph_delete(model->graph) != 0) return false;
+    model->graph = nullptr;
+    if (model->container_loaded && api.unload_container(context, model->container_handle) != 0) {
+      return false;
     }
-    return ok;
+    model->container_loaded = false;
+    return true;
   }
 
   freetpu_status_t build(SouthboundModel* model, const std::string& function) {
@@ -218,7 +222,7 @@ struct SouthboundDevice::Impl {
 
     // Only affects speed, so a refusal is not an error.
     performance_mode_applied = false;
-    if (performance_mode >= 0 && known_at_least(kMinorPerformanceMode)) {
+    if (api.annotate_graph && performance_mode >= 0 && known_at_least(kMinorPerformanceMode)) {
       performance_mode_applied =
           api.annotate_graph(model->graph, "edgetpu_performance_mode",
                              std::to_string(performance_mode).c_str()) == 0;
@@ -229,9 +233,10 @@ struct SouthboundDevice::Impl {
     return FREETPU_OK;
   }
 
-  bool owns(const SouthboundModel* model) const {
+  // False for a model that is only kept because its release failed half-way.
+  bool can_run(const SouthboundModel* model) const {
     return std::any_of(models.begin(), models.end(),
-                       [model](const auto& m) { return m.get() == model; });
+                       [model](const auto& m) { return m.get() == model && m->invocation; });
   }
 };
 
@@ -346,7 +351,8 @@ freetpu_status_t SouthboundDevice::load(SouthboundProgram program, SouthboundMod
 
   const freetpu_status_t status = impl_->build(model.get(), program.function);
   if (status != FREETPU_OK) {
-    (void)impl_->release(model.get());
+    // The service may still read the container, so its bytes have to stay.
+    if (!impl_->release(model.get())) impl_->models.push_back(std::move(model));
     return status;
   }
   *out = model.get();
@@ -359,9 +365,11 @@ freetpu_status_t SouthboundDevice::unload(SouthboundModel* model) {
   const auto it = std::find_if(impl_->models.begin(), impl_->models.end(),
                                [model](const auto& m) { return m.get() == model; });
   if (it == impl_->models.end()) return impl_->fail(FREETPU_ERR_INVALID_ARG, "unknown model");
-  const bool ok = impl_->release(model);
+  if (!impl_->release(model)) {
+    return impl_->fail(FREETPU_ERR_DEVICE, "the service failed to release a model");
+  }
   impl_->models.erase(it);
-  return ok ? FREETPU_OK : impl_->fail(FREETPU_ERR_DEVICE, "the service failed to release a model");
+  return FREETPU_OK;
 }
 
 freetpu_status_t SouthboundDevice::register_dmabuf(int fd, size_t offset, size_t size,
@@ -387,15 +395,15 @@ freetpu_status_t SouthboundDevice::unregister_buffer(uint64_t handle) {
   for (auto& model : impl_->models) {
     for (Port& port : model->ports) {
       if (!port.attached || port.handle != handle) continue;
-      (void)impl_->api.detach(model->invocation, impl_->context, port.name.c_str(), handle);
-      port.attached = false;
-      model->prepared = false;
+      if (!impl_->detach(model.get(), &port)) {
+        return impl_->service_fail("thrInvocationContextDetachBuffer");
+      }
     }
   }
-  impl_->buffers.erase(it);
   if (impl_->api.unregister_buffer(impl_->context, handle) != 0) {
     return impl_->service_fail("thrUnregisterBuffer");
   }
+  impl_->buffers.erase(it);
   return FREETPU_OK;
 }
 
@@ -403,7 +411,7 @@ freetpu_status_t SouthboundDevice::run(SouthboundModel* model,
                                        const uint64_t* inputs, size_t input_count,
                                        const uint64_t* outputs, size_t output_count) {
   std::lock_guard<std::mutex> lock(service_mutex());
-  if (!impl_->owns(model)) return impl_->fail(FREETPU_ERR_INVALID_ARG, "unknown model");
+  if (!impl_->can_run(model)) return impl_->fail(FREETPU_ERR_INVALID_ARG, "unknown model");
   if (input_count != model->input_count || input_count + output_count != model->ports.size() ||
       (input_count > 0u && !inputs) || !outputs) {
     return impl_->fail(FREETPU_ERR_INVALID_ARG, "wrong number of inputs or outputs");
@@ -424,12 +432,8 @@ freetpu_status_t SouthboundDevice::run(SouthboundModel* model,
     Port& port = model->ports[i];
     if (port.attached && port.handle == wanted(i)) continue;
     model->prepared = false;
-    if (port.attached) {
-      port.attached = false;
-      if (impl_->api.detach(model->invocation, impl_->context, port.name.c_str(),
-                            port.handle) != 0) {
-        return impl_->service_fail("thrInvocationContextDetachBuffer");
-      }
+    if (!impl_->detach(model, &port)) {
+      return impl_->service_fail("thrInvocationContextDetachBuffer");
     }
     if (impl_->api.attach(model->invocation, impl_->context, port.name.c_str(), wanted(i)) != 0) {
       return impl_->service_fail("thrInvocationContextAttachBuffer");

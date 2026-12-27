@@ -49,7 +49,8 @@ std::atomic<int> g_inside{0};
 
 // Counts the call, notices overlapping calls, and applies an injected failure.
 struct Call {
-  explicit Call(const char* name) : failing(g_fail == name) {
+  explicit Call(const char* name)
+      : failing(("," + g_fail + ",").find("," + std::string(name) + ",") != std::string::npos) {
     if (g_inside.fetch_add(1) != 0) ++g_violations;
     ++g_calls[name];
   }
@@ -80,6 +81,7 @@ bool intact(uint64_t handle) {
 
 extern "C" {
 
+// fail: names of the calls that fail, separated by commas.
 void fake_reset(const char* version, const char* fail) {
   g_version = version;
   g_fail = fail;
@@ -180,11 +182,13 @@ int thrGraphAssignSq(ThrGraph* g, const char*, uint64_t container, const char* f
   g->assigned = true;
   return rule(!g->frozen && g->node && g_containers.count(container));
 }
+#ifndef FAKE_WITHOUT_ANNOTATE
 int thrGraphAnnotateGraph(ThrGraph* g, const char* key, const char* value) {
   ENTER("thrGraphAnnotateGraph");
   if (!std::strcmp(key, "edgetpu_performance_mode")) g_mode = value;
   return rule(!g->frozen);
 }
+#endif
 
 int thrRegisterBufferWithOffset(ThrContext* c, int type, void* buffer, size_t offset, size_t size,
                                 uint64_t* handle) {

@@ -53,6 +53,8 @@ class SouthboundDevice {
   // Takes over the container bytes and keeps them until unload(). The service
   // makes its own copy of weights inside the container, so changing those needs
   // a new container. Weights that change between runs belong in an input.
+  // If the service refuses to release a model or buffer, unload() and
+  // unregister_buffer() return an error and can be called again.
   freetpu_status_t load(SouthboundProgram program, SouthboundModel** out);
   freetpu_status_t unload(SouthboundModel* model);
 
