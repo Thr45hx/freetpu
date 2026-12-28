@@ -6,13 +6,20 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <list>
 #include <mutex>
 #include <new>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
-// Only the part of the SouthBound API that is used here, declared from
-// Google's public sb_api.h.
+// Only the part of the SouthBound API that is used here. Declarations, constants
+// and attribute keys come from LiteRT (Copyright Google LLC, Apache-2.0), commit
+// 952c8115a6ab63a17691d113a2001ad9412807ce, litert/vendors/google_tensor/dispatch/:
+//   functions, kThr* values      sb_api.h
+//   first version per feature    sb_api_features.h
+//   edgetpu_use_tpu_tachyon      litert_dispatch_device_context.cc
+//   edgetpu_performance_mode     litert_dispatch_graph.cc
 struct ThrContext;
 struct ThrGraph;
 struct ThrInvocationContext;
@@ -28,7 +35,7 @@ constexpr int kNodeTypeNpu = 2;
 constexpr int kContainerTypeMlModel = 2;
 constexpr int kBufferTypeDmaBuf = 3;
 
-// First SouthBound 0.x version with each feature (LiteRT, sb_api_features.h).
+// First SouthBound 0.x version with each feature.
 constexpr int kMinorDmaBuf = 15;
 constexpr int kMinorNamedFunctions = 17;
 constexpr int kMinorPerformanceMode = 18;
@@ -121,17 +128,24 @@ struct Port {
   bool        attached = false;
 };
 
+// A loaded container and the models that use it. The service may keep identical
+// bytes only once per context, and then one unload hits every one of them.
+struct Container {
+  std::vector<uint8_t> bytes;
+  ThrHandle            handle = 0u;
+  size_t               users = 0u;
+};
+
 }  // namespace
 
 struct SouthboundModel {
-  std::vector<uint8_t>  container;
-  ThrHandle             container_handle = 0u;
-  bool                  container_loaded = false;
+  Container*            container = nullptr;
   ThrGraph*             graph = nullptr;
   ThrInvocationContext* invocation = nullptr;
   std::vector<Port>     ports;  // inputs, then outputs
   size_t                input_count = 0u;
   bool                  prepared = false;
+  bool                  unloading = false;  // unload() has started, so no more runs
 };
 
 struct SouthboundDevice::Impl {
@@ -143,7 +157,11 @@ struct SouthboundDevice::Impl {
   int         performance_mode = -1;
   bool        performance_mode_applied = false;
   std::string error;
+  std::list<Container>                          containers;
   std::vector<std::unique_ptr<SouthboundModel>> models;
+  // A failed load() that the service did not let us undo. At most one: load()
+  // finishes this cleanup first.
+  std::unique_ptr<SouthboundModel>              pending;
   std::unordered_map<ThrHandle, size_t>         buffers;  // handle -> bytes
 
   bool known_older_than(int minor_needed) const { return major == 0 && minor < minor_needed; }
@@ -168,6 +186,37 @@ struct SouthboundDevice::Impl {
     return true;
   }
 
+  // Comparing the bytes needs no hash: other sizes and other bytes end it early.
+  bool acquire_container(SouthboundModel* model, std::vector<uint8_t> bytes) {
+    auto it = std::find_if(containers.begin(), containers.end(),
+                           [&bytes](const Container& c) { return c.bytes == bytes; });
+    if (it == containers.end()) {
+      it = containers.emplace(containers.end());
+      it->bytes = std::move(bytes);
+      if (api.load_container(context, kContainerTypeMlModel, it->bytes.data(), it->bytes.size(),
+                             &it->handle) != 0) {
+        containers.erase(it);
+        return false;
+      }
+    }
+    ++it->users;
+    model->container = &*it;
+    return true;
+  }
+
+  // The last user unloads it. If the service refuses, that user keeps it.
+  bool release_container(SouthboundModel* model) {
+    Container* const container = model->container;
+    if (container && container->users == 1u) {
+      if (api.unload_container(context, container->handle) != 0) return false;
+      containers.remove_if([container](const Container& c) { return &c == container; });
+    } else if (container) {
+      --container->users;
+    }
+    model->container = nullptr;
+    return true;
+  }
+
   // Releases in reverse order of creation. Works on half-built models too.
   // Stops when the service refuses and keeps the rest, so it can be called again.
   bool release(SouthboundModel* model) {
@@ -180,19 +229,13 @@ struct SouthboundDevice::Impl {
     model->invocation = nullptr;
     if (model->graph && api.graph_delete(model->graph) != 0) return false;
     model->graph = nullptr;
-    if (model->container_loaded && api.unload_container(context, model->container_handle) != 0) {
-      return false;
-    }
-    model->container_loaded = false;
-    return true;
+    return release_container(model);
   }
 
-  freetpu_status_t build(SouthboundModel* model, const std::string& function) {
-    if (api.load_container(context, kContainerTypeMlModel, model->container.data(),
-                           model->container.size(), &model->container_handle) != 0) {
+  freetpu_status_t build(SouthboundModel* model, SouthboundProgram program) {
+    if (!acquire_container(model, std::move(program.container))) {
       return service_fail("thrLoadSqContainer");
     }
-    model->container_loaded = true;
 
     model->graph = api.graph_create(context);
     if (!model->graph) return service_fail("thrGraphCreate");
@@ -215,36 +258,42 @@ struct SouthboundDevice::Impl {
 
     // Older services take no function name and run the container's only function.
     const char* name =
-        function.empty() || known_older_than(kMinorNamedFunctions) ? nullptr : function.c_str();
-    if (api.assign(model->graph, kNode, model->container_handle, name) != 0) {
+        program.function.empty() || known_older_than(kMinorNamedFunctions)
+            ? nullptr
+            : program.function.c_str();
+    if (api.assign(model->graph, kNode, model->container->handle, name) != 0) {
       return service_fail("thrGraphAssignSq");
     }
 
     // Only affects speed, so a refusal is not an error.
-    performance_mode_applied = false;
-    if (api.annotate_graph && performance_mode >= 0 && known_at_least(kMinorPerformanceMode)) {
-      performance_mode_applied =
-          api.annotate_graph(model->graph, "edgetpu_performance_mode",
-                             std::to_string(performance_mode).c_str()) == 0;
-    }
+    const bool mode_applied =
+        api.annotate_graph && performance_mode >= 0 && known_at_least(kMinorPerformanceMode) &&
+        api.annotate_graph(model->graph, "edgetpu_performance_mode",
+                           std::to_string(performance_mode).c_str()) == 0;
 
     model->invocation = api.invocation_get(model->graph, context);
     if (!model->invocation) return service_fail("thrInvocationContextGet");
+    performance_mode_applied = mode_applied;
     return FREETPU_OK;
   }
 
-  // False for a model that is only kept because its release failed half-way.
   bool can_run(const SouthboundModel* model) const {
     return std::any_of(models.begin(), models.end(),
-                       [model](const auto& m) { return m.get() == model && m->invocation; });
+                       [model](const auto& m) { return m.get() == model && !m->unloading; });
   }
 };
 
 bool southbound_library_path_ok(const char* ld_library_path) {
-  if (!ld_library_path) return true;
-  const char* vendor = std::strstr(ld_library_path, "/vendor/lib64");
-  const char* system = std::strstr(ld_library_path, "/system/lib64");
-  return !vendor || (system && system < vendor);
+  std::string_view rest(ld_library_path ? ld_library_path : "");
+  while (!rest.empty()) {
+    const size_t     colon = rest.find(':');
+    std::string_view entry = rest.substr(0u, colon);
+    rest.remove_prefix(colon == std::string_view::npos ? rest.size() : colon + 1u);
+    while (!entry.empty() && entry.back() == '/') entry.remove_suffix(1u);
+    if (entry == "/system/lib64") return true;
+    if (entry == "/vendor/lib64") return false;
+  }
+  return true;
 }
 
 SouthboundDevice::SouthboundDevice(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -278,8 +327,8 @@ freetpu_status_t SouthboundDevice::open(const SouthboundOptions& options,
     const char* reason = ::dlerror();
     return fail(FREETPU_ERR_NOT_FOUND, reason ? reason : "dlopen failed");
   }
-  // The library stays loaded for the life of the process: it may keep its own
-  // threads after the context is gone.
+  // No dlclose, on purpose: the library may keep its own threads after the
+  // context is gone.
 
   std::unique_ptr<Impl> impl(new (std::nothrow) Impl);
   if (!impl) return fail(FREETPU_ERR_NO_MEMORY, "out of memory");
@@ -319,6 +368,7 @@ freetpu_status_t SouthboundDevice::open(const SouthboundOptions& options,
 SouthboundDevice::~SouthboundDevice() {
   if (!impl_) return;
   std::lock_guard<std::mutex> lock(service_mutex());
+  if (impl_->pending) (void)impl_->release(impl_->pending.get());
   for (auto& model : impl_->models) (void)impl_->release(model.get());
   for (const auto& buffer : impl_->buffers) {
     (void)impl_->api.unregister_buffer(impl_->context, buffer.first);
@@ -333,10 +383,21 @@ freetpu_status_t SouthboundDevice::load(SouthboundProgram program, SouthboundMod
   if (program.container.empty() || program.output_bytes.empty()) {
     return impl_->fail(FREETPU_ERR_INVALID_ARG, "a program needs a container and an output");
   }
+  for (const auto* sizes : {&program.input_bytes, &program.output_bytes}) {
+    if (std::find(sizes->begin(), sizes->end(), 0u) != sizes->end()) {
+      return impl_->fail(FREETPU_ERR_INVALID_ARG, "an input or output has no bytes");
+    }
+  }
+  if (impl_->pending) {
+    if (!impl_->release(impl_->pending.get())) {
+      return impl_->fail(FREETPU_ERR_DEVICE,
+                         "the service still refuses to release an earlier failed load");
+    }
+    impl_->pending.reset();
+  }
 
   std::unique_ptr<SouthboundModel> model(new (std::nothrow) SouthboundModel);
   if (!model) return impl_->fail(FREETPU_ERR_NO_MEMORY, "out of memory");
-  model->container = std::move(program.container);
   model->input_count = program.input_bytes.size();
   const auto add_ports = [&model](const std::vector<size_t>& sizes, const char* prefix) {
     for (size_t i = 0u; i < sizes.size(); ++i) {
@@ -349,10 +410,10 @@ freetpu_status_t SouthboundDevice::load(SouthboundProgram program, SouthboundMod
   add_ports(program.input_bytes, "in");
   add_ports(program.output_bytes, "out");
 
-  const freetpu_status_t status = impl_->build(model.get(), program.function);
+  const freetpu_status_t status = impl_->build(model.get(), std::move(program));
   if (status != FREETPU_OK) {
     // The service may still read the container, so its bytes have to stay.
-    if (!impl_->release(model.get())) impl_->models.push_back(std::move(model));
+    if (!impl_->release(model.get())) impl_->pending = std::move(model);
     return status;
   }
   *out = model.get();
@@ -365,6 +426,7 @@ freetpu_status_t SouthboundDevice::unload(SouthboundModel* model) {
   const auto it = std::find_if(impl_->models.begin(), impl_->models.end(),
                                [model](const auto& m) { return m.get() == model; });
   if (it == impl_->models.end()) return impl_->fail(FREETPU_ERR_INVALID_ARG, "unknown model");
+  model->unloading = true;
   if (!impl_->release(model)) {
     return impl_->fail(FREETPU_ERR_DEVICE, "the service failed to release a model");
   }
@@ -375,7 +437,7 @@ freetpu_status_t SouthboundDevice::unload(SouthboundModel* model) {
 freetpu_status_t SouthboundDevice::register_dmabuf(int fd, size_t offset, size_t size,
                                                    uint64_t* out_handle) {
   std::lock_guard<std::mutex> lock(service_mutex());
-  if (fd < 0 || size == 0u || !out_handle) {
+  if (fd < 0 || size == 0u || offset > SIZE_MAX - size || !out_handle) {
     return impl_->fail(FREETPU_ERR_INVALID_ARG, "bad dma-buf arguments");
   }
   ThrHandle handle = 0u;

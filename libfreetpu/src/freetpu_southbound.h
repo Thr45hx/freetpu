@@ -6,7 +6,7 @@
 // It loads the phone's own libedgetpu_litert.so with dlopen and runs programs
 // through the system's TPU service. The functions it calls are the SouthBound
 // API that Google publishes in LiteRT (Apache-2.0):
-// litert/vendors/google_tensor/dispatch/sb_api.h
+// https://github.com/google-ai-edge/LiteRT/blob/952c8115a6ab63a17691d113a2001ad9412807ce/litert/vendors/google_tensor/dispatch/sb_api.h
 //
 // Built only with -DFREETPU_ENABLE_SOUTHBOUND=ON. The direct path does not use it.
 
@@ -24,12 +24,13 @@ namespace ob {
 struct SouthboundProgram {
   std::vector<uint8_t> container;    // model container, with or without weights
   std::string          function;     // function inside the container
-  std::vector<size_t>  input_bytes;  // one entry per input, in the program's order
-  std::vector<size_t>  output_bytes; // one entry per output, in the program's order
+  std::vector<size_t>  input_bytes;  // one entry per input, in the program's order, none 0
+  std::vector<size_t>  output_bytes; // one entry per output, in the program's order, none 0
 };
 
 struct SouthboundOptions {
-  // nullptr: the phone's libedgetpu_litert.so.
+  // nullptr: the phone's libedgetpu_litert.so. Any other path is loaded as it
+  // is, without the southbound_library_path_ok() check.
   const char* library_path = nullptr;
   // edgetpu_performance_mode, 0..5 (5 = burst). -1 leaves the service default.
   int performance_mode = 5;
@@ -37,8 +38,9 @@ struct SouthboundOptions {
 
 struct SouthboundModel;
 
-// Runs are synchronous. All calls into the service are serialized within the
-// process, because the SouthBound API is not thread-safe.
+// Runs are synchronous. The SouthBound API is not thread-safe, so one lock per
+// process serializes the calls made here. It does not cover other code in the
+// process that uses the same library.
 class SouthboundDevice {
  public:
   static freetpu_status_t open(const SouthboundOptions& options,
@@ -53,8 +55,12 @@ class SouthboundDevice {
   // Takes over the container bytes and keeps them until unload(). The service
   // makes its own copy of weights inside the container, so changing those needs
   // a new container. Weights that change between runs belong in an input.
+  // Models with identical container bytes share one loaded container.
   // If the service refuses to release a model or buffer, unload() and
-  // unregister_buffer() return an error and can be called again.
+  // unregister_buffer() return an error and can be called again. A model cannot
+  // run anymore once unload() was called, even if that failed.
+  // If a failed load() cannot be undone, the next one tries that again first and
+  // fails if the service still refuses.
   freetpu_status_t load(SouthboundProgram program, SouthboundModel** out);
   freetpu_status_t unload(SouthboundModel* model);
 
@@ -65,6 +71,8 @@ class SouthboundDevice {
   freetpu_status_t unregister_buffer(uint64_t handle);
 
   // Runs the model once and waits for it. The service has no timeout.
+  // After FREETPU_ERR_DEVICE it is unknown whether the TPU has stopped: treat the
+  // outputs as undefined and do not reuse the buffers for anything else.
   // Repeating a call with the same buffers skips attach and prepare. To update
   // a buffer in place, pass the same handle as input and output.
   freetpu_status_t run(SouthboundModel* model,
@@ -72,7 +80,8 @@ class SouthboundDevice {
                        const uint64_t* outputs, size_t output_count);
 
   const char* service_version() const;
-  // False if the library is too old for performance modes, or refused the value.
+  // About the last successful load(): false if the library is too old for
+  // performance modes, or refused the value.
   bool performance_mode_applied() const;
   std::string last_error() const;
 
@@ -83,7 +92,8 @@ class SouthboundDevice {
 };
 
 // The client library aborts the process if LD_LIBRARY_PATH lists /vendor/lib64
-// without /system/lib64 before it. Returns false for such a value.
+// without /system/lib64 before it. Returns false for such a value. Only whole
+// entries count, with or without a slash at the end.
 bool southbound_library_path_ok(const char* ld_library_path);
 
 }  // namespace ob

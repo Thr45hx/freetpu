@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -32,6 +33,7 @@ const char* g_library = nullptr;
 const char* g_library_without_annotate = nullptr;
 
 void (*fake_reset)(const char*, const char*) = nullptr;
+void (*fake_dedup)(int) = nullptr;
 int (*fake_violations)() = nullptr;
 int (*fake_live)() = nullptr;
 int (*fake_calls)(const char*) = nullptr;
@@ -54,9 +56,10 @@ freetpu_status_t open_fake(Device* out, int performance_mode = 5) {
   return ob::SouthboundDevice::open(options, out, nullptr);
 }
 
-ob::SouthboundProgram program(size_t inputs = 1u) {
+ob::SouthboundProgram program(size_t inputs = 1u, uint8_t last_byte = 0x5a) {
   ob::SouthboundProgram p;
   p.container.assign(1000u, 0x5a);
+  p.container.back() = last_byte;
   p.function = "main";
   p.input_bytes.assign(inputs, kBytes);
   p.output_bytes = {kBytes};
@@ -102,11 +105,17 @@ void test_open_errors() {
   CHECK(open_fake(&device, 6) == FREETPU_ERR_INVALID_ARG);
   CHECK(open_fake(&device, -2) == FREETPU_ERR_INVALID_ARG);
 
+  for (const char* ok : {"", ":", "/", "/data/lib", "/system/lib64", "/system/lib64:/vendor/lib64",
+                         "/system/lib64/:/vendor/lib64//", ":/data/lib::/system/lib64:/vendor/lib64",
+                         "/vendor/lib64x", "/vendor/lib64/egl", "/data/vendor/lib64", "vendor/lib64"}) {
+    CHECK(ob::southbound_library_path_ok(ok));
+  }
   CHECK(ob::southbound_library_path_ok(nullptr));
-  CHECK(ob::southbound_library_path_ok("/data/lib"));
-  CHECK(ob::southbound_library_path_ok("/system/lib64:/vendor/lib64"));
-  CHECK(!ob::southbound_library_path_ok("/vendor/lib64"));
-  CHECK(!ob::southbound_library_path_ok("/vendor/lib64:/system/lib64"));
+  for (const char* bad : {"/vendor/lib64", "/vendor/lib64/", "::/vendor/lib64:",
+                          "/vendor/lib64:/system/lib64", "/system/lib64x:/vendor/lib64",
+                          "/system/lib64/egl:/vendor/lib64", "/data/system/lib64:/vendor/lib64"}) {
+    CHECK(!ob::southbound_library_path_ok(bad));
+  }
 }
 
 void test_versions() {
@@ -345,11 +354,9 @@ void test_release_failures() {
       if (!start(&device)) return;
       fake_reset("0.21.0", call);
       CHECK(device->unload(model) == FREETPU_ERR_DEVICE);
-      const bool still_whole = !std::strcmp(call, "thrInvocationContextDetachBuffer") ||
-                               !std::strcmp(call, "thrInvocationContextDelete");
       fake_reset("0.21.0", "");
-      CHECK(device->run(model, &a, 1u, &c, 1u) ==
-            (still_whole ? FREETPU_OK : FREETPU_ERR_INVALID_ARG));
+      CHECK(device->run(model, &a, 1u, &c, 1u) == FREETPU_ERR_INVALID_ARG);
+      CHECK(fake_calls("thrInvocationContextAttachBuffer") == 0);
       if (retry) {
         CHECK(device->unload(model) == FREETPU_OK);
         CHECK(device->unload(model) == FREETPU_ERR_INVALID_ARG);
@@ -359,14 +366,140 @@ void test_release_failures() {
     }
   }
 
-  // A load that fails, and then cannot be undone either.
+  // A load that fails, and then cannot be undone either. Only one of these is kept: until the
+  // service lets go of it, nothing new is loaded.
+  for (const std::string refused : {"thrGraphDelete", "thrUnloadSqContainer"}) {
+    for (const bool retry : {true, false}) {
+      Device device;
+      if (!start(&device)) return;
+      const int live = fake_live();
+      ob::SouthboundModel* second = nullptr;
+      fake_reset("0.21.0", ("thrInvocationContextGet," + refused).c_str());
+      CHECK(device->load(program(1u, 0x5b), &second) == FREETPU_ERR_DEVICE && second == nullptr);
+      CHECK(device->last_error() == "thrInvocationContextGet failed");
+      const int left = fake_live();
+      CHECK(left > live);
+
+      fake_reset("0.21.0", refused.c_str());
+      for (int i = 1; i <= 3; ++i) {
+        CHECK(device->load(program(1u, 0x5c), &second) == FREETPU_ERR_DEVICE && second == nullptr);
+        CHECK(fake_calls(refused.c_str()) == i);
+      }
+      CHECK(fake_calls("thrLoadSqContainer") == 0 && fake_calls("thrGraphCreate") == 0);
+      CHECK(fake_live() == left);
+      CHECK(device->run(model, &a, 1u, &c, 1u) == FREETPU_OK);  // the good model does not care
+
+      fake_reset("0.21.0", "");
+      ob::SouthboundProgram empty_input = program();
+      empty_input.input_bytes[0] = 0u;
+      CHECK(device->load(empty_input, &second) == FREETPU_ERR_INVALID_ARG);
+      CHECK(fake_calls(refused.c_str()) == 0);  // a bad call does not start the cleanup
+      if (retry) {
+        CHECK(device->load(program(1u, 0x5c), &second) == FREETPU_OK);
+        CHECK(fake_calls("thrUnloadSqContainer") == 1 && fake_calls("thrLoadSqContainer") == 1);
+        CHECK(device->run(second, &a, 1u, &c, 1u) == FREETPU_OK);
+      }
+      finish(&device);
+    }
+  }
+}
+
+void test_guards() {
+  fake_reset("0.21.0", "");
   Device device;
-  if (!start(&device)) return;
-  fake_reset("0.21.0", "thrInvocationContextGet,thrUnloadSqContainer");
-  ob::SouthboundModel* second = nullptr;
-  CHECK(device->load(program(), &second) == FREETPU_ERR_DEVICE && second == nullptr);
-  CHECK(device->last_error() == "thrInvocationContextGet failed");
-  finish(&device);
+  CHECK(open_fake(&device) == FREETPU_OK);
+  if (!device) return;
+
+  // Sizes: none of these reach the service.
+  ob::SouthboundModel* model = nullptr;
+  ob::SouthboundProgram p = program(2u);
+  p.input_bytes[1] = 0u;
+  CHECK(device->load(p, &model) == FREETPU_ERR_INVALID_ARG && model == nullptr);
+  p = program();
+  p.output_bytes.push_back(0u);
+  CHECK(device->load(p, &model) == FREETPU_ERR_INVALID_ARG && model == nullptr);
+  CHECK(fake_calls("thrLoadSqContainer") == 0);
+  File file;
+  uint64_t handle = 0u;
+  CHECK(device->register_dmabuf(file.fd(), SIZE_MAX, 1u, &handle) == FREETPU_ERR_INVALID_ARG);
+  CHECK(device->register_dmabuf(file.fd(), 4096u, SIZE_MAX - 4095u, &handle) ==
+        FREETPU_ERR_INVALID_ARG);
+  CHECK(fake_calls("thrRegisterBufferWithOffset") == 0);
+  CHECK(device->register_dmabuf(file.fd(), 4096u, SIZE_MAX - 4096u, &handle) == FREETPU_OK);
+
+  // performance_mode_applied() is about the last load that worked.
+  for (const bool applied : {true, false}) {
+    fake_reset("0.21.0", applied ? "" : "thrGraphAnnotateGraph");
+    CHECK(device->load(program(), &model) == FREETPU_OK);
+    CHECK(device->performance_mode_applied() == applied);
+    fake_reset("0.21.0", applied ? "thrGraphAnnotateGraph,thrInvocationContextGet"
+                                 : "thrInvocationContextGet");
+    CHECK(device->load(program(), &model) == FREETPU_ERR_DEVICE);
+    CHECK(fake_calls("thrGraphAnnotateGraph") == 1);
+    CHECK(device->performance_mode_applied() == applied);
+  }
+  fake_reset("0.21.0", "");
+  device.reset();
+  CHECK(fake_live() == 0 && fake_violations() == 0);
+}
+
+// Two models from the same bytes. The service may give both the same container, so one of them
+// going away must not end the other.
+void test_shared_container() {
+  Device device;
+  CHECK(open_fake(&device) == FREETPU_OK);
+  if (!device) return;
+  File in, out;
+  in.fill(3u);
+  uint64_t a = 0u, b = 0u;
+  CHECK(device->register_dmabuf(in.fd(), 0u, kBytes, &a) == FREETPU_OK);
+  CHECK(device->register_dmabuf(out.fd(), 0u, kBytes, &b) == FREETPU_OK);
+  const auto runs = [&](ob::SouthboundModel* model) {
+    out.fill(0u);
+    return device->run(model, &a, 1u, &b, 1u) == FREETPU_OK && out.holds(4u);
+  };
+  const auto loads = [] { return fake_calls("thrLoadSqContainer"); };
+  const auto unloads = [] { return fake_calls("thrUnloadSqContainer"); };
+
+  fake_reset("0.21.0", "");
+  ob::SouthboundModel *first = nullptr, *second = nullptr, *other = nullptr;
+  CHECK(device->load(program(), &first) == FREETPU_OK);
+  CHECK(device->load(program(), &second) == FREETPU_OK && second != first);
+  CHECK(loads() == 1);
+  CHECK(device->load(program(1u, 0x5b), &other) == FREETPU_OK);  // same size, other bytes
+  CHECK(loads() == 2);
+  CHECK(runs(first) && runs(second) && runs(other));
+
+  // The first one leaves, the second one stays usable.
+  CHECK(device->unload(first) == FREETPU_OK);
+  CHECK(unloads() == 0);
+  CHECK(runs(second));
+
+  // So does a load of the same bytes that fails half-way.
+  fake_reset("0.21.0", "thrInvocationContextGet");
+  CHECK(device->load(program(), &first) == FREETPU_ERR_DEVICE && first == nullptr);
+  CHECK(loads() == 0 && unloads() == 0);
+  fake_reset("0.21.0", "");
+  CHECK(runs(second));
+
+  // The last one unloads it. If the service refuses, the bytes stay and the call can be repeated.
+  fake_reset("0.21.0", "thrUnloadSqContainer");
+  CHECK(device->unload(second) == FREETPU_ERR_DEVICE);
+  CHECK(unloads() == 1);
+  fake_reset("0.21.0", "");
+  CHECK(device->load(program(), &first) == FREETPU_OK);  // meanwhile somebody else uses it again
+  CHECK(loads() == 0);
+  CHECK(device->unload(second) == FREETPU_OK);
+  CHECK(unloads() == 0);
+  CHECK(runs(first) && runs(other));
+  CHECK(device->unload(first) == FREETPU_OK);
+  CHECK(unloads() == 1);
+  CHECK(runs(other));
+  CHECK(device->load(program(), &first) == FREETPU_OK);
+  CHECK(loads() == 1);
+  CHECK(runs(first));
+  device.reset();
+  CHECK(fake_live() == 0 && fake_violations() == 0);
 }
 
 void test_threads() {
@@ -413,6 +546,7 @@ int main(int argc, char** argv) {
   g_library_without_annotate = argv[2];
   void* fake = ::dlopen(g_library, RTLD_NOW | RTLD_LOCAL);
   if (!fake || !find(fake, "fake_reset", &fake_reset) ||
+      !find(fake, "fake_dedup", &fake_dedup) ||
       !find(fake, "fake_violations", &fake_violations) || !find(fake, "fake_live", &fake_live) ||
       !find(fake, "fake_calls", &fake_calls) || !find(fake, "fake_function", &fake_function) ||
       !find(fake, "fake_mode", &fake_mode)) {
@@ -420,11 +554,16 @@ int main(int argc, char** argv) {
     return 2;
   }
   test_open_errors();
-  test_versions();
-  test_run();
-  test_service_failures();
-  test_release_failures();
-  test_threads();
+  for (const int dedup : {0, 1}) {
+    fake_dedup(dedup);
+    test_versions();
+    test_run();
+    test_service_failures();
+    test_release_failures();
+    test_guards();
+    test_shared_container();
+    test_threads();
+  }
   if (g_fails != 0) {
     std::fprintf(stderr, "%d check(s) failed\n", g_fails);
     return 1;

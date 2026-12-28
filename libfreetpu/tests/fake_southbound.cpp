@@ -36,7 +36,7 @@ struct ThrInvocationContext {
 
 namespace {
 
-struct Container { const uint8_t* data; size_t size; uint64_t sum; };
+struct Container { ThrContext* context; const uint8_t* data; size_t size; uint64_t sum; };
 struct Buffer { ThrContext* context; int fd; size_t offset, size; int attached; };
 
 std::map<uint64_t, Container> g_containers;
@@ -45,6 +45,7 @@ uint64_t g_next_container = 0, g_next_buffer = 0;  // 0 is a valid handle
 std::map<std::string, int> g_calls;
 std::string g_version = "0.21.0", g_fail, g_function = "<none>", g_mode = "<none>";
 int g_violations = 0, g_live = 0;
+bool g_dedup = false;
 std::atomic<int> g_inside{0};
 
 // Counts the call, notices overlapping calls, and applies an injected failure.
@@ -89,6 +90,9 @@ void fake_reset(const char* version, const char* fail) {
   g_function = g_mode = "<none>";
   g_violations = 0;
 }
+// on: identical bytes get the handle they already have in this context, and one unload ends it for
+// everybody. Seen with the 0.21.0 service, but not with every container.
+void fake_dedup(int on) { g_dedup = on != 0; }
 int fake_violations() { return g_violations; }
 int fake_live() { return g_live + static_cast<int>(g_containers.size() + g_buffers.size()); }
 int fake_calls(const char* name) { return g_calls[name]; }
@@ -116,8 +120,17 @@ int thrLoadSqContainer(ThrContext* c, int type, const void* data, size_t size, u
   ENTER("thrLoadSqContainer");
   if (rule(type == 2 && data && size && c->tachyon)) return -1;
   const auto* bytes = static_cast<const uint8_t*>(data);
+  if (g_dedup) {
+    for (const auto& [known, container] : g_containers) {
+      if (container.context == c && container.size == size &&
+          std::memcmp(container.data, bytes, size) == 0) {
+        *handle = known;
+        return 0;
+      }
+    }
+  }
   *handle = g_next_container++;
-  g_containers[*handle] = {bytes, size, checksum(bytes, size)};
+  g_containers[*handle] = {c, bytes, size, checksum(bytes, size)};
   ++c->containers;
   return 0;
 }
@@ -254,7 +267,7 @@ int thrInvocationContextPrepareForInvoke(ThrInvocationContext* ic, bool fence) {
 }
 int thrInvocationContextInvokeOnce(ThrInvocationContext* ic) {
   ENTER("thrInvocationContextInvokeOnce");
-  if (rule(ic->prepared && !ic->running)) return -1;
+  if (rule(ic->prepared && !ic->running && intact(ic->graph->container))) return -1;
   ic->running = true;
   std::this_thread::yield();  // gives an unserialized caller a chance to show
   if (ic->graph->inputs.empty()) return 0;

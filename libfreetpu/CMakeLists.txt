@@ -124,7 +124,12 @@ endif()
 
 if (FREETPU_ENABLE_SOUTHBOUND AND CMAKE_DL_LIBS)
   target_link_libraries(freetpu PUBLIC ${CMAKE_DL_LIBS})
-  string(APPEND FREETPU_PKGCONFIG_LIBS_PRIVATE " -l${CMAKE_DL_LIBS}")
+  foreach(_lib IN LISTS CMAKE_DL_LIBS)
+    if (NOT _lib MATCHES "^[-/]")  # a bare name, not a flag or a path
+      string(PREPEND _lib "-l")
+    endif()
+    string(APPEND FREETPU_PKGCONFIG_LIBS_PRIVATE " ${_lib}")
+  endforeach()
 endif()
 
 if (FREETPU_BUILD_TESTS)
